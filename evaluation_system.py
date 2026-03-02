@@ -1,391 +1,517 @@
 """
-Evaluation System - Mede a performance do RAG de forma científica
-David's RAG System - Fase 5: Avaliação e Otimização
-
-Por que avaliar?
-- RAG sem avaliação é "tiro no escuro"
-- Dados objetivos para decidir qual estratégia usar
-- Detecta problemas antes de ir para produção
-- Permite otimização contínua
+Evaluation System - Sistema de Avaliação Científica
+Implementa LLM-as-Judge e métricas quantitativas para avaliar performance do RAG
 """
 
 import json
-import yaml
-import pandas as pd
-from pathlib import Path
-from typing import List, Dict, Any, Tuple
-from rag_agent import RAGAgent
-from rich.console import Console
-from rich.table import Table
-from rich.progress import track
-from rich.panel import Panel
-import statistics
+import logging
 import time
+from typing import Dict, List, Optional, Tuple
 from datetime import datetime
+import statistics
+import os
 
-console = Console()
+# Configurar logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-class RAGEvaluator:
+class EvaluationSystem:
     """
-    Avalia performance do RAG usando múltiplas métricas.
-    
-    Métricas implementadas:
-    - Relevância (LLM as Judge)
-    - Tempo de resposta
-    - Confiança do sistema
-    - Cobertura das fontes
-    - Consistência entre execuções
+    Sistema de avaliação científica para RAG
+    Implementa LLM-as-Judge, métricas de retrieval e análise de performance
     """
     
-    def __init__(self, config_path: str = "config.yaml"):
-        with open(config_path, 'r', encoding='utf-8') as f:
-            self.config = yaml.safe_load(f)
+    def __init__(self, llm_provider: str = 'openai'):
+        """
+        Inicializa o sistema de avaliação
         
-        self.agent = RAGAgent(config_path)
-        self.evaluation_data_path = Path(self.config['paths']['evaluation_data'])
-        self.results_path = Path(self.config['paths']['results'])
+        Args:
+            llm_provider: Provedor LLM para avaliação ('openai', 'local')
+        """
+        self.llm_provider = llm_provider
+        self.llm_client = None
+        self.evaluation_history = []
         
-        # Cria pastas necessárias
-        self.evaluation_data_path.mkdir(parents=True, exist_ok=True)
-        self.results_path.mkdir(parents=True, exist_ok=True)
+        self._setup_llm_evaluator()
+        logger.info("📊 Sistema de Avaliação inicializado")
     
-    def create_evaluation_dataset(self) -> str:
-        """
-        Cria dataset de avaliação baseado nos documentos processados.
-        
-        Este é o coração da avaliação - perguntas + respostas esperadas.
-        """
-        console.print("[blue]📝 Criando dataset de avaliação...[/blue]")
-        
-        # Dataset exemplo - você deve expandir isso baseado no seu conteúdo
-        evaluation_questions = [
-            {
-                "question": "O que é RAG?",
-                "expected_answer": "RAG (Retrieval-Augmented Generation) é uma técnica que combina recuperação de informações com geração de texto por modelos de linguagem.",
-                "category": "definição",
-                "difficulty": "fácil"
-            },
-            {
-                "question": "Quais são as principais vantagens do RAG?",
-                "expected_answer": "As principais vantagens incluem: acesso a informações atualizadas sem retreinar o modelo, redução de alucinações ao fornecer contexto factual, capacidade de trabalhar com bases de conhecimento específicas e transparência sobre as fontes.",
-                "category": "vantagens",
-                "difficulty": "médio"
-            },
-            {
-                "question": "Como funciona o processo de retrieval no RAG?",
-                "expected_answer": "O sistema busca documentos ou trechos relevantes em uma base de conhecimento baseado na consulta do usuário, geralmente através de similaridade semântica usando embeddings.",
-                "category": "processo",
-                "difficulty": "médio"
-            },
-            {
-                "question": "Quais são os principais desafios do RAG?",
-                "expected_answer": "Os desafios incluem: qualidade da recuperação afeta a resposta, necessidade de chunking eficiente, balanceamento entre precisão e recall, e otimização dos embeddings para domínio específico.",
-                "category": "desafios",
-                "difficulty": "difícil"
-            },
-            {
-                "question": "Por que a qualidade da recuperação é importante no RAG?",
-                "expected_answer": "A qualidade da recuperação afeta diretamente a qualidade da resposta final, pois o modelo de linguagem gera respostas baseadas no contexto recuperado.",
-                "category": "processo",
-                "difficulty": "médio"
-            }
-        ]
-        
-        # Salva dataset
-        dataset_file = self.evaluation_data_path / "evaluation_dataset.json"
-        with open(dataset_file, 'w', encoding='utf-8') as f:
-            json.dump(evaluation_questions, f, ensure_ascii=False, indent=2)
-        
-        console.print(f"[green]✅ Dataset criado com {len(evaluation_questions)} perguntas[/green]")
-        console.print(f"[blue]📁 Salvo em: {dataset_file}[/blue]")
-        
-        return str(dataset_file)
-    
-    def evaluate_relevance(self, question: str, answer: str, expected_answer: str) -> Dict[str, Any]:
-        """
-        Avalia relevância da resposta usando LLM as Judge.
-        """
-        judge_prompt = f"""Avalie a qualidade da resposta gerada pelo sistema RAG:
-
-**PERGUNTA:**
-{question}
-
-**RESPOSTA ESPERADA:**
-{expected_answer}
-
-**RESPOSTA GERADA:**
-{answer}
-
-**CRITÉRIOS DE AVALIAÇÃO:**
-1. Precisão factual (0-10)
-2. Completude da resposta (0-10) 
-3. Relevância para a pergunta (0-10)
-4. Clareza e organização (0-10)
-
-**FORMATO DA RESPOSTA:**
-Forneça apenas um JSON válido:
-{{
-    "precisao": <nota 0-10>,
-    "completude": <nota 0-10>,
-    "relevancia": <nota 0-10>,
-    "clareza": <nota 0-10>,
-    "nota_final": <média das 4 notas>,
-    "justificativa": "<explicação breve>"
-}}"""
-        
+    def _setup_llm_evaluator(self):
+        """Configura LLM para avaliação"""
         try:
-            # Usa o próprio agente LLM para avaliar
-            if self.config['llm']['provider'] == "openai":
-                from langchain.schema import HumanMessage, SystemMessage
-                messages = [
-                    SystemMessage(content="Você é um avaliador especializado em sistemas RAG. Responda sempre em JSON válido."),
-                    HumanMessage(content=judge_prompt)
-                ]
-                response = self.agent.llm_client(messages)
-                result_text = response.content.strip()
-            
-            elif self.config['llm']['provider'] == "gemini":
-                full_prompt = f"Você é um avaliador especializado em sistemas RAG. Responda sempre em JSON válido.\n\n{judge_prompt}"
-                response = self.agent.llm_client.generate_content(full_prompt)
-                result_text = response.text.strip()
-            
-            # Tenta parsear JSON
-            # Remove markdown se presente
-            if "```json" in result_text:
-                result_text = result_text.split("```json")[1].split("```")[0]
-            elif "```" in result_text:
-                result_text = result_text.split("```")[1].split("```")[0]
-            
-            evaluation = json.loads(result_text)
-            
-            # Valida estrutura
-            required_keys = ['precisao', 'completude', 'relevancia', 'clareza', 'nota_final']
-            if all(key in evaluation for key in required_keys):
-                return evaluation
+            if self.llm_provider == 'openai':
+                import openai
+                openai.api_key = os.getenv('OPENAI_API_KEY')
+                self.llm_client = openai
+                logger.info("✅ Avaliador OpenAI configurado")
             else:
-                raise ValueError("JSON incompleto")
-                
+                logger.warning("⚠️ LLM avaliador não configurado, usando métricas básicas")
         except Exception as e:
-            console.print(f"[yellow]⚠️  Erro na avaliação automática: {e}[/yellow]")
-            # Fallback: avaliação simples baseada em similaridade de strings
-            return {
-                "precisao": 5.0,
-                "completude": 5.0,
-                "relevancia": 5.0,
-                "clareza": 5.0,
-                "nota_final": 5.0,
-                "justificativa": f"Avaliação automática falhou: {str(e)}"
-            }
+            logger.error(f"❌ Erro configurando avaliador: {e}")
     
-    def run_evaluation(self, 
-                      dataset_file: str, 
-                      collections_to_test: List[str] = None,
-                      retrieval_configs_to_test: List[str] = None) -> Dict[str, Any]:
+    def evaluate_rag_response(self, 
+                            question: str, 
+                            answer: str, 
+                            retrieved_docs: List[Dict],
+                            expected_answer: str = None) -> Dict:
         """
-        Executa avaliação completa do sistema RAG.
+        Avalia uma resposta RAG completa
+        
+        Args:
+            question: Pergunta original
+            answer: Resposta gerada pelo RAG
+            retrieved_docs: Documentos recuperados
+            expected_answer: Resposta esperada (opcional)
+            
+        Returns:
+            Dict: Métricas de avaliação
         """
-        # Carrega dataset
-        with open(dataset_file, 'r', encoding='utf-8') as f:
-            questions = json.load(f)
+        logger.info(f"🔍 Avaliando resposta RAG")
         
-        # Define coleções e configurações a testar
-        if collections_to_test is None:
-            available_collections = self.agent.vector_store.list_collections()
-            collections_to_test = [col.name for col in available_collections]
-        
-        if retrieval_configs_to_test is None:
-            retrieval_configs_to_test = list(self.config['retrieval_configs'].keys())
-        
-        console.print(f"[blue]🧪 Testando {len(collections_to_test)} coleções x {len(retrieval_configs_to_test)} configurações[/blue]")
-        console.print(f"[blue]📋 {len(questions)} perguntas no dataset[/blue]")
-        
-        all_results = []
-        
-        # Testa cada combinação
-        total_tests = len(collections_to_test) * len(retrieval_configs_to_test) * len(questions)
-        current_test = 0
-        
-        for collection in collections_to_test:
-            for config in retrieval_configs_to_test:
-                console.print(f"\n[yellow]🔄 Testando: {collection} + {config}[/yellow]")
-                
-                collection_results = {
-                    'collection': collection,
-                    'retrieval_config': config,
-                    'questions_results': [],
-                    'summary_metrics': {}
-                }
-                
-                for question_data in track(questions, description=f"Pergunta"):
-                    current_test += 1
-                    
-                    question = question_data['question']
-                    expected = question_data['expected_answer']
-                    
-                    # Mede tempo de resposta
-                    start_time = time.time()
-                    result = self.agent.ask(question, collection, config)
-                    response_time = time.time() - start_time
-                    
-                    if 'error' in result:
-                        question_result = {
-                            'question': question,
-                            'expected_answer': expected,
-                            'actual_answer': f"ERRO: {result['error']}",
-                            'error': True,
-                            'response_time': response_time,
-                            'evaluation': {
-                                'nota_final': 0.0,
-                                'justificativa': 'Sistema retornou erro'
-                            }
-                        }
-                    else:
-                        # Avalia resposta
-                        evaluation = self.evaluate_relevance(
-                            question, 
-                            result['answer'], 
-                            expected
-                        )
-                        
-                        question_result = {
-                            'question': question,
-                            'expected_answer': expected,
-                            'actual_answer': result['answer'],
-                            'error': False,
-                            'response_time': response_time,
-                            'confidence': result['confidence'],
-                            'retrieval_info': result['retrieval_info'],
-                            'sources': result['sources'],
-                            'evaluation': evaluation,
-                            'category': question_data.get('category', 'geral'),
-                            'difficulty': question_data.get('difficulty', 'médio')
-                        }
-                    
-                    collection_results['questions_results'].append(question_result)
-                
-                # Calcula métricas resumo
-                valid_results = [r for r in collection_results['questions_results'] if not r['error']]
-                
-                if valid_results:
-                    scores = [r['evaluation']['nota_final'] for r in valid_results]
-                    response_times = [r['response_time'] for r in valid_results]
-                    confidences = [r['confidence'] for r in valid_results if 'confidence' in r]
-                    
-                    collection_results['summary_metrics'] = {
-                        'avg_score': round(statistics.mean(scores), 2),
-                        'median_score': round(statistics.median(scores), 2),
-                        'std_score': round(statistics.stdev(scores) if len(scores) > 1 else 0, 2),
-                        'avg_response_time': round(statistics.mean(response_times), 3),
-                        'avg_confidence': round(statistics.mean(confidences) if confidences else 0, 3),
-                        'success_rate': round(len(valid_results) / len(questions), 3),
-                        'total_questions': len(questions),
-                        'successful_answers': len(valid_results)
-                    }
-                else:
-                    collection_results['summary_metrics'] = {
-                        'avg_score': 0.0,
-                        'success_rate': 0.0,
-                        'total_questions': len(questions),
-                        'successful_answers': 0
-                    }
-                
-                all_results.append(collection_results)
-        
-        # Salva resultados completos
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        results_file = self.results_path / f"evaluation_results_{timestamp}.json"
-        
-        final_results = {
-            'timestamp': timestamp,
-            'dataset_used': dataset_file,
-            'collections_tested': collections_to_test,
-            'retrieval_configs_tested': retrieval_configs_to_test,
-            'results': all_results
+        evaluation = {
+            'timestamp': datetime.now().isoformat(),
+            'question': question,
+            'answer': answer,
+            'metrics': {}
         }
         
-        with open(results_file, 'w', encoding='utf-8') as f:
-            json.dump(final_results, f, ensure_ascii=False, indent=2)
+        # 1. Avaliação da qualidade da resposta (LLM-as-Judge)
+        if self.llm_client:
+            response_quality = self._evaluate_response_quality(question, answer, retrieved_docs)
+            evaluation['metrics']['response_quality'] = response_quality
         
-        console.print(f"\n[green]✅ Avaliação concluída![/green]")
-        console.print(f"[blue]📁 Resultados salvos em: {results_file}[/blue]")
+        # 2. Métricas de retrieval
+        retrieval_metrics = self._evaluate_retrieval(question, retrieved_docs)
+        evaluation['metrics']['retrieval'] = retrieval_metrics
         
-        return final_results
+        # 3. Métricas de relevância
+        relevance_metrics = self._evaluate_relevance(question, answer, retrieved_docs)
+        evaluation['metrics']['relevance'] = relevance_metrics
+        
+        # 4. Métricas de completude
+        completeness_metrics = self._evaluate_completeness(question, answer, retrieved_docs)
+        evaluation['metrics']['completeness'] = completeness_metrics
+        
+        # 5. Comparação com resposta esperada (se disponível)
+        if expected_answer:
+            accuracy_metrics = self._evaluate_accuracy(answer, expected_answer)
+            evaluation['metrics']['accuracy'] = accuracy_metrics
+        
+        # 6. Calcular score geral
+        overall_score = self._calculate_overall_score(evaluation['metrics'])
+        evaluation['overall_score'] = overall_score
+        
+        # Adicionar ao histórico
+        self.evaluation_history.append(evaluation)
+        
+        logger.info(f"✅ Avaliação concluída - Score: {overall_score:.2f}")
+        return evaluation
     
-    def show_results_summary(self, results: Dict[str, Any]):
-        """
-        Mostra resumo visual dos resultados.
-        """
-        console.print("\n[bold blue]📊 RESUMO DOS RESULTADOS[/bold blue]")
+    def _evaluate_response_quality(self, question: str, answer: str, retrieved_docs: List[Dict]) -> Dict:
+        """Avalia qualidade da resposta usando LLM-as-Judge"""
+        try:
+            # Criar contexto dos documentos
+            context = "\n".join([doc.get('text', '')[:500] for doc in retrieved_docs[:3]])
+            
+            prompt = f"""
+            Avalie a qualidade desta resposta RAG numa escala de 0-10:
+
+            PERGUNTA: {question}
+
+            CONTEXTO DISPONÍVEL:
+            {context}
+
+            RESPOSTA GERADA:
+            {answer}
+
+            Critérios de avaliação:
+            1. Precisão: A resposta está factualmente correta? (0-10)
+            2. Relevância: A resposta responde diretamente à pergunta? (0-10) 
+            3. Completude: A resposta é completa e abrangente? (0-10)
+            4. Clareza: A resposta é clara e bem estruturada? (0-10)
+            5. Uso do contexto: A resposta utiliza bem as informações fornecidas? (0-10)
+
+            Responda APENAS em formato JSON:
+            {{
+                "precisao": <score>,
+                "relevancia": <score>,
+                "completude": <score>,
+                "clareza": <score>,
+                "uso_contexto": <score>,
+                "justificativa": "<breve explicação>"
+            }}
+            """
+            
+            response = self.llm_client.ChatCompletion.create(
+                model="gpt-3.5-turbo",
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.1,
+                max_tokens=500
+            )
+            
+            # Parsear resposta JSON
+            result = json.loads(response.choices[0].message.content)
+            
+            # Calcular média
+            scores = [result[key] for key in ['precisao', 'relevancia', 'completude', 'clareza', 'uso_contexto']]
+            result['score_medio'] = sum(scores) / len(scores)
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"❌ Erro na avaliação LLM: {e}")
+            return self._fallback_quality_evaluation(question, answer)
+    
+    def _fallback_quality_evaluation(self, question: str, answer: str) -> Dict:
+        """Avaliação de qualidade usando métricas simples"""
+        # Métricas básicas baseadas em heurísticas
         
-        # Tabela comparativa
-        table = Table(title="Comparação de Performance")
-        table.add_column("Coleção", style="cyan")
-        table.add_column("Config Retrieval", style="magenta")
-        table.add_column("Score Médio", style="green")
-        table.add_column("Taxa Sucesso", style="yellow")
-        table.add_column("Tempo Médio (s)", style="blue")
-        table.add_column("Confiança Média", style="red")
+        # Relevância baseada em sobreposição de palavras
+        question_words = set(question.lower().split())
+        answer_words = set(answer.lower().split())
+        word_overlap = len(question_words.intersection(answer_words)) / len(question_words)
         
-        # Ordena por score médio
-        sorted_results = sorted(
-            results['results'], 
-            key=lambda x: x['summary_metrics']['avg_score'], 
+        # Completude baseada no tamanho da resposta
+        completeness = min(len(answer) / 200, 1.0)  # Resposta ideal ~200 chars
+        
+        # Clareza baseada na estrutura
+        clarity = 0.8 if len(answer.split('.')) > 1 else 0.5  # Múltiplas frases
+        
+        return {
+            'precisao': 7.0,  # Valor padrão
+            'relevancia': word_overlap * 10,
+            'completude': completeness * 10,
+            'clareza': clarity * 10,
+            'uso_contexto': 7.0,  # Valor padrão
+            'score_medio': (7.0 + word_overlap*10 + completeness*10 + clarity*10 + 7.0) / 5,
+            'justificativa': 'Avaliação automática usando métricas heurísticas'
+        }
+    
+    def _evaluate_retrieval(self, question: str, retrieved_docs: List[Dict]) -> Dict:
+        """Avalia qualidade do retrieval"""
+        if not retrieved_docs:
+            return {
+                'num_docs': 0,
+                'avg_relevance': 0,
+                'coverage': 0,
+                'diversity': 0
+            }
+        
+        # Número de documentos recuperados
+        num_docs = len(retrieved_docs)
+        
+        # Relevância média (baseada em similarity score se disponível)
+        relevance_scores = []
+        for doc in retrieved_docs:
+            if 'similarity_score' in doc:
+                relevance_scores.append(doc['similarity_score'])
+            else:
+                # Calcular relevância básica por sobreposição de palavras
+                doc_text = doc.get('text', '').lower()
+                question_words = question.lower().split()
+                overlap = sum(1 for word in question_words if word in doc_text)
+                relevance_scores.append(overlap / len(question_words))
+        
+        avg_relevance = statistics.mean(relevance_scores) if relevance_scores else 0
+        
+        # Cobertura (diversidade de fontes)
+        sources = set()
+        for doc in retrieved_docs:
+            if 'source' in doc:
+                sources.add(doc['source'])
+        coverage = len(sources)
+        
+        # Diversidade de conteúdo (baseada em tamanhos diferentes)
+        sizes = [len(doc.get('text', '')) for doc in retrieved_docs]
+        diversity = statistics.stdev(sizes) / statistics.mean(sizes) if len(sizes) > 1 and statistics.mean(sizes) > 0 else 0
+        
+        return {
+            'num_docs': num_docs,
+            'avg_relevance': avg_relevance,
+            'coverage': coverage,
+            'diversity': diversity,
+            'retrieval_score': (avg_relevance * 0.4 + min(coverage/3, 1) * 0.3 + min(diversity, 1) * 0.3) * 10
+        }
+    
+    def _evaluate_relevance(self, question: str, answer: str, retrieved_docs: List[Dict]) -> Dict:
+        """Avalia relevância da resposta para a pergunta"""
+        # Sobreposição de palavras-chave
+        question_words = set(question.lower().split())
+        answer_words = set(answer.lower().split())
+        
+        # Remover stop words comuns
+        stop_words = {'o', 'a', 'e', 'de', 'do', 'da', 'em', 'um', 'uma', 'para', 'com', 'como', 'que', 'é', 'ser'}
+        question_words -= stop_words
+        answer_words -= stop_words
+        
+        if not question_words:
+            return {'keyword_overlap': 0, 'semantic_relevance': 0.5}
+        
+        keyword_overlap = len(question_words.intersection(answer_words)) / len(question_words)
+        
+        # Relevância semântica simples (baseada na presença de conceitos relacionados)
+        semantic_score = 0.7  # Placeholder para análise semântica mais avançada
+        
+        return {
+            'keyword_overlap': keyword_overlap,
+            'semantic_relevance': semantic_score,
+            'relevance_score': (keyword_overlap * 0.6 + semantic_score * 0.4) * 10
+        }
+    
+    def _evaluate_completeness(self, question: str, answer: str, retrieved_docs: List[Dict]) -> Dict:
+        """Avalia completude da resposta"""
+        # Aspectos da pergunta que podem precisar ser abordados
+        question_aspects = self._identify_question_aspects(question)
+        
+        # Verificar se a resposta aborda os aspectos identificados
+        addressed_aspects = 0
+        for aspect in question_aspects:
+            if any(keyword in answer.lower() for keyword in aspect):
+                addressed_aspects += 1
+        
+        aspect_coverage = addressed_aspects / len(question_aspects) if question_aspects else 0.5
+        
+        # Completude baseada na extensão da resposta vs. informação disponível
+        total_context_length = sum(len(doc.get('text', '')) for doc in retrieved_docs)
+        answer_length = len(answer)
+        
+        length_ratio = min(answer_length / max(total_context_length * 0.1, 100), 1.0)
+        
+        return {
+            'aspect_coverage': aspect_coverage,
+            'length_adequacy': length_ratio,
+            'completeness_score': (aspect_coverage * 0.7 + length_ratio * 0.3) * 10
+        }
+    
+    def _identify_question_aspects(self, question: str) -> List[List[str]]:
+        """Identifica aspectos/tópicos que a pergunta está solicitando"""
+        question_lower = question.lower()
+        
+        aspects = []
+        
+        # Aspectos temporais
+        if any(word in question_lower for word in ['quando', 'prazo', 'tempo', 'duração']):
+            aspects.append(['prazo', 'tempo', 'duração', 'dias', 'período'])
+        
+        # Aspectos de procedimento
+        if any(word in question_lower for word in ['como', 'processo', 'procedimento', 'solicitar']):
+            aspects.append(['procedimento', 'processo', 'etapas', 'passos'])
+        
+        # Aspectos de localização
+        if any(word in question_lower for word in ['onde', 'local', 'endereço']):
+            aspects.append(['local', 'endereço', 'localização'])
+        
+        # Aspectos de requisitos
+        if any(word in question_lower for word in ['requisitos', 'necessário', 'preciso']):
+            aspects.append(['requisitos', 'necessário', 'obrigatório'])
+        
+        # Aspectos financeiros
+        if any(word in question_lower for word in ['preço', 'custo', 'valor', 'pagamento']):
+            aspects.append(['preço', 'custo', 'valor', 'pagamento', 'dinheiro'])
+        
+        return aspects if aspects else [['informação', 'dados', 'detalhes']]
+    
+    def _evaluate_accuracy(self, generated_answer: str, expected_answer: str) -> Dict:
+        """Compara resposta gerada com resposta esperada"""
+        # Similaridade baseada em palavras
+        gen_words = set(generated_answer.lower().split())
+        exp_words = set(expected_answer.lower().split())
+        
+        if not exp_words:
+            return {'word_similarity': 0, 'length_similarity': 0}
+        
+        word_similarity = len(gen_words.intersection(exp_words)) / len(gen_words.union(exp_words))
+        
+        # Similaridade de tamanho
+        length_similarity = 1 - abs(len(generated_answer) - len(expected_answer)) / max(len(generated_answer), len(expected_answer))
+        
+        return {
+            'word_similarity': word_similarity,
+            'length_similarity': length_similarity,
+            'accuracy_score': (word_similarity * 0.8 + length_similarity * 0.2) * 10
+        }
+    
+    def _calculate_overall_score(self, metrics: Dict) -> float:
+        """Calcula score geral baseado em todas as métricas"""
+        scores = []
+        weights = []
+        
+        # Response quality (peso maior se disponível)
+        if 'response_quality' in metrics and 'score_medio' in metrics['response_quality']:
+            scores.append(metrics['response_quality']['score_medio'])
+            weights.append(0.4)
+        
+        # Retrieval quality
+        if 'retrieval' in metrics and 'retrieval_score' in metrics['retrieval']:
+            scores.append(metrics['retrieval']['retrieval_score'])
+            weights.append(0.2)
+        
+        # Relevance
+        if 'relevance' in metrics and 'relevance_score' in metrics['relevance']:
+            scores.append(metrics['relevance']['relevance_score'])
+            weights.append(0.2)
+        
+        # Completeness
+        if 'completeness' in metrics and 'completeness_score' in metrics['completeness']:
+            scores.append(metrics['completeness']['completeness_score'])
+            weights.append(0.2)
+        
+        # Accuracy (se disponível)
+        if 'accuracy' in metrics and 'accuracy_score' in metrics['accuracy']:
+            scores.append(metrics['accuracy']['accuracy_score'])
+            weights.append(0.1)
+        
+        if not scores:
+            return 5.0  # Score neutro se nenhuma métrica disponível
+        
+        # Normalizar pesos
+        total_weight = sum(weights)
+        normalized_weights = [w / total_weight for w in weights]
+        
+        # Calcular média ponderada
+        weighted_score = sum(score * weight for score, weight in zip(scores, normalized_weights))
+        
+        return weighted_score
+    
+    def compare_strategies(self, evaluations: List[Dict]) -> Dict:
+        """Compara múltiplas estratégias RAG"""
+        if not evaluations:
+            return {}
+        
+        # Agrupar por estratégia
+        strategy_results = {}
+        for eval_data in evaluations:
+            strategy = eval_data.get('strategy', 'unknown')
+            if strategy not in strategy_results:
+                strategy_results[strategy] = []
+            strategy_results[strategy].append(eval_data)
+        
+        # Calcular estatísticas por estratégia
+        comparison = {}
+        for strategy, results in strategy_results.items():
+            scores = [r['overall_score'] for r in results]
+            
+            comparison[strategy] = {
+                'total_evaluations': len(results),
+                'avg_score': statistics.mean(scores),
+                'median_score': statistics.median(scores),
+                'std_score': statistics.stdev(scores) if len(scores) > 1 else 0,
+                'min_score': min(scores),
+                'max_score': max(scores),
+                'success_rate': len([s for s in scores if s >= 7]) / len(scores)
+            }
+        
+        # Ranking das estratégias
+        ranked_strategies = sorted(
+            comparison.items(), 
+            key=lambda x: x[1]['avg_score'], 
             reverse=True
         )
         
-        for result in sorted_results:
-            metrics = result['summary_metrics']
-            table.add_row(
-                result['collection'],
-                result['retrieval_config'],
-                f"{metrics['avg_score']:.2f}",
-                f"{metrics['success_rate']:.1%}",
-                f"{metrics.get('avg_response_time', 0):.3f}",
-                f"{metrics.get('avg_confidence', 0):.3f}"
-            )
+        return {
+            'strategies': comparison,
+            'ranking': ranked_strategies,
+            'best_strategy': ranked_strategies[0][0] if ranked_strategies else None
+        }
+    
+    def generate_performance_report(self) -> Dict:
+        """Gera relatório de performance baseado no histórico"""
+        if not self.evaluation_history:
+            return {'error': 'Nenhuma avaliação no histórico'}
         
-        console.print(table)
+        # Estatísticas gerais
+        scores = [eval_data['overall_score'] for eval_data in self.evaluation_history]
         
-        # Destaca o melhor resultado
-        if sorted_results:
-            best = sorted_results[0]
-            console.print(Panel(
-                f"🥇 **MELHOR CONFIGURAÇÃO:**\n"
-                f"Coleção: {best['collection']}\n"
-                f"Retrieval: {best['retrieval_config']}\n"
-                f"Score: {best['summary_metrics']['avg_score']:.2f}/10\n"
-                f"Taxa de Sucesso: {best['summary_metrics']['success_rate']:.1%}",
-                title="🏆 Resultado Vencedor"
-            ))
+        report = {
+            'generated_at': datetime.now().isoformat(),
+            'total_evaluations': len(self.evaluation_history),
+            'overall_stats': {
+                'avg_score': statistics.mean(scores),
+                'median_score': statistics.median(scores),
+                'std_score': statistics.stdev(scores) if len(scores) > 1 else 0,
+                'min_score': min(scores),
+                'max_score': max(scores),
+                'success_rate': len([s for s in scores if s >= 7]) / len(scores)
+            }
+        }
+        
+        # Análise temporal (últimas 24h vs. histórico)
+        recent_evals = [
+            eval_data for eval_data in self.evaluation_history 
+            if datetime.fromisoformat(eval_data['timestamp']) > 
+               datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        ]
+        
+        if recent_evals:
+            recent_scores = [eval_data['overall_score'] for eval_data in recent_evals]
+            report['recent_performance'] = {
+                'evaluations_today': len(recent_evals),
+                'avg_score_today': statistics.mean(recent_scores),
+                'improvement': statistics.mean(recent_scores) - statistics.mean(scores)
+            }
+        
+        # Análise por categoria de métrica
+        metric_analysis = {}
+        for metric_type in ['response_quality', 'retrieval', 'relevance', 'completeness']:
+            values = []
+            for eval_data in self.evaluation_history:
+                if metric_type in eval_data.get('metrics', {}):
+                    metric_data = eval_data['metrics'][metric_type]
+                    if metric_type == 'response_quality' and 'score_medio' in metric_data:
+                        values.append(metric_data['score_medio'])
+                    elif f'{metric_type}_score' in metric_data:
+                        values.append(metric_data[f'{metric_type}_score'])
+            
+            if values:
+                metric_analysis[metric_type] = {
+                    'avg': statistics.mean(values),
+                    'std': statistics.stdev(values) if len(values) > 1 else 0
+                }
+        
+        report['metric_analysis'] = metric_analysis
+        
+        return report
+    
+    def save_evaluation_history(self, file_path: str):
+        """Salva histórico de avaliações"""
+        try:
+            with open(file_path, 'w') as f:
+                json.dump(self.evaluation_history, f, indent=2)
+            logger.info(f"💾 Histórico salvo em {file_path}")
+        except Exception as e:
+            logger.error(f"❌ Erro salvando histórico: {e}")
+    
+    def load_evaluation_history(self, file_path: str):
+        """Carrega histórico de avaliações"""
+        try:
+            with open(file_path, 'r') as f:
+                self.evaluation_history = json.load(f)
+            logger.info(f"📂 Histórico carregado de {file_path}")
+        except Exception as e:
+            logger.error(f"❌ Erro carregando histórico: {e}")
 
 def main():
-    """
-    Função principal para executar avaliação completa.
-    """
-    console.print("[bold blue]📊 RAG Evaluation System - Iniciando...[/bold blue]")
+    """Função de teste"""
+    evaluator = EvaluationSystem()
     
-    try:
-        evaluator = RAGEvaluator()
-        
-        # Cria dataset se não existir
-        dataset_file = evaluator.evaluation_data_path / "evaluation_dataset.json"
-        if not dataset_file.exists():
-            console.print("[yellow]⚠️  Dataset de avaliação não encontrado, criando...[/yellow]")
-            dataset_file = evaluator.create_evaluation_dataset()
-        else:
-            console.print(f"[green]✅ Usando dataset existente: {dataset_file}[/green]")
-        
-        # Executa avaliação
-        results = evaluator.run_evaluation(str(dataset_file))
-        
-        # Mostra resultados
-        evaluator.show_results_summary(results)
-        
-        console.print("\n[bold green]🎉 Avaliação completa concluída![/bold green]")
-        
-    except Exception as e:
-        console.print(f"[red]❌ Erro durante avaliação: {e}[/red]")
-        console.print("[yellow]⚠️  Verifique se o sistema RAG está configurado corretamente[/yellow]")
+    # Teste de avaliação
+    test_question = "Como solicitar férias?"
+    test_answer = "Para solicitar férias, você deve fazer a solicitação com 30 dias de antecedência através do sistema interno, com aprovação do gestor direto."
+    test_docs = [
+        {
+            'text': 'Férias devem ser solicitadas com 30 dias de antecedência através do sistema interno',
+            'source': 'politica_ferias.txt',
+            'similarity_score': 0.85
+        }
+    ]
+    
+    # Avaliar resposta
+    evaluation = evaluator.evaluate_rag_response(
+        test_question, test_answer, test_docs
+    )
+    
+    print("=== Resultado da Avaliação ===")
+    print(f"Score Geral: {evaluation['overall_score']:.2f}")
+    print(f"Métricas: {json.dumps(evaluation['metrics'], indent=2)}")
 
 if __name__ == "__main__":
     main()

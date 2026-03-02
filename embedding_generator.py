@@ -1,378 +1,388 @@
 """
-Embedding Generator - Converte chunks em vetores matemáticos
-David's RAG System - Fase 3: Vetorização e Armazenamento
-
-Por que embeddings?
-- LLMs não entendem texto diretamente, precisam de números
-- Embeddings capturam o SIGNIFICADO semântico do texto
-- Permitem busca por similaridade matemática
-- São a ponte entre texto humano e processamento de máquina
+Embedding Generator - Gerador de Embeddings
+Cria embeddings para chunks de texto usando diferentes provedores
 """
 
-import json
-import yaml
 import os
-from pathlib import Path
-from typing import List, Dict, Any, Optional
-import chromadb
-from chromadb.config import Settings
-from langchain.embeddings import OpenAIEmbeddings
-from langchain.vectorstores import Chroma
-from langchain.schema import Document
-from openai import OpenAI
-import google.generativeai as genai
-from rich.console import Console
-from rich.progress import track
-from rich.table import Table
-import time
-from dotenv import load_dotenv
+import logging
+import numpy as np
+from typing import List, Dict, Optional, Tuple
+import json
+from datetime import datetime
 
-# Carrega variáveis de ambiente
-load_dotenv()
-
-console = Console()
+# Configurar logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 class EmbeddingGenerator:
     """
-    Gera embeddings para chunks usando diferentes provedores.
-    
-    Filosofia: Testar diferentes modelos de embedding e 
-    medir qual funciona melhor para seu tipo de conteúdo.
+    Gerador de embeddings com suporte a múltiplos provedores
+    Suporta OpenAI, Hugging Face, e modelos locais
     """
     
-    def __init__(self, config_path: str = "config.yaml"):
-        with open(config_path, 'r', encoding='utf-8') as f:
-            self.config = yaml.safe_load(f)
+    def __init__(self, provider: str = 'openai', model: str = None):
+        """
+        Inicializa o gerador de embeddings
         
-        self.embedding_config = self.config['embeddings']
-        self.vector_db_config = self.config['vector_db']
+        Args:
+            provider: Provedor de embeddings ('openai', 'huggingface', 'local')
+            model: Nome do modelo específico
+        """
+        self.provider = provider
+        self.model = model or self._get_default_model(provider)
+        self.client = None
+        self.embedding_cache = {}
         
-        # Inicializa cliente de embeddings
-        self.embedding_client = self._setup_embedding_client()
-        
-        # Inicializa banco vetorial
-        self.vector_store = self._setup_vector_store()
+        self._initialize_provider()
+        logger.info(f"🔗 Embedding Generator inicializado: {provider}/{self.model}")
     
-    def _setup_embedding_client(self):
-        """
-        Configura o cliente de embeddings baseado na configuração.
-        """
-        provider = self.embedding_config['provider']
-        
-        if provider == "openai":
+    def _get_default_model(self, provider: str) -> str:
+        """Retorna modelo padrão para cada provedor"""
+        defaults = {
+            'openai': 'text-embedding-ada-002',
+            'huggingface': 'sentence-transformers/all-MiniLM-L6-v2',
+            'local': 'all-MiniLM-L6-v2'
+        }
+        return defaults.get(provider, 'text-embedding-ada-002')
+    
+    def _initialize_provider(self):
+        """Inicializa o provedor de embeddings"""
+        try:
+            if self.provider == 'openai':
+                self._setup_openai()
+            elif self.provider == 'huggingface':
+                self._setup_huggingface()
+            elif self.provider == 'local':
+                self._setup_local()
+            else:
+                raise ValueError(f"Provedor não suportado: {self.provider}")
+                
+        except Exception as e:
+            logger.error(f"❌ Erro inicializando {self.provider}: {e}")
+            self._setup_fallback()
+    
+    def _setup_openai(self):
+        """Configura cliente OpenAI"""
+        try:
+            import openai
             api_key = os.getenv('OPENAI_API_KEY')
             if not api_key:
-                raise ValueError("OPENAI_API_KEY não encontrada no arquivo .env")
+                raise ValueError("OPENAI_API_KEY não encontrada")
             
-            return OpenAIEmbeddings(
-                model=self.embedding_config['model'],
-                openai_api_key=api_key
-            )
-        
-        elif provider == "gemini":
-            api_key = os.getenv('GEMINI_API_KEY')
-            if not api_key:
-                raise ValueError("GEMINI_API_KEY não encontrada no arquivo .env")
+            openai.api_key = api_key
+            self.client = openai
+            logger.info("✅ Cliente OpenAI configurado")
             
-            genai.configure(api_key=api_key)
-            return genai  # Será usado diretamente nas funções
-        
-        else:
-            raise ValueError(f"Provider de embedding não suportado: {provider}")
-    
-    def _setup_vector_store(self):
-        """
-        Configura o banco de dados vetorial.
-        """
-        if self.vector_db_config['type'] == 'chroma':
-            # ChromaDB local
-            persist_dir = Path(self.vector_db_config['persist_directory'])
-            persist_dir.mkdir(parents=True, exist_ok=True)
-            
-            client = chromadb.PersistentClient(
-                path=str(persist_dir),
-                settings=Settings(anonymized_telemetry=False)
-            )
-            
-            return client
-        
-        else:
-            raise ValueError(f"Tipo de banco vetorial não suportado: {self.vector_db_config['type']}")
-    
-    def generate_embeddings_batch(self, texts: List[str]) -> List[List[float]]:
-        """
-        Gera embeddings para uma lista de textos.
-        
-        Por que batch?
-        - Mais eficiente que processar um por vez
-        - Reduz número de chamadas API
-        - Melhores limites de rate limiting
-        """
-        if self.embedding_config['provider'] == "openai":
-            # OpenAI processa batches automaticamente
-            embeddings = self.embedding_client.embed_documents(texts)
-            return embeddings
-        
-        elif self.embedding_config['provider'] == "gemini":
-            embeddings = []
-            for text in texts:
-                try:
-                    # Gemini precisa ser processado um por vez
-                    result = genai.embed_content(
-                        model="models/embedding-001",
-                        content=text,
-                        task_type="retrieval_document"
-                    )
-                    embeddings.append(result['embedding'])
-                    time.sleep(0.1)  # Rate limiting gentil
-                    
-                except Exception as e:
-                    console.print(f"[red]Erro gerando embedding: {e}[/red]")
-                    # Embedding zero como fallback
-                    embeddings.append([0.0] * 768)  # Gemini usa 768 dimensões
-            
-            return embeddings
-    
-    def create_collection(self, collection_name: str, chunks: List[Dict]) -> bool:
-        """
-        Cria uma coleção no banco vetorial com os chunks.
-        
-        Por que coleções separadas?
-        - Permite testar diferentes estratégias de chunking
-        - Facilita comparação de performance
-        - Organização limpa dos experimentos
-        """
-        try:
-            console.print(f"[blue]📊 Criando coleção: {collection_name}[/blue]")
-            
-            # Prepara textos e metadados
-            texts = [chunk['content'] for chunk in chunks]
-            metadatas = [chunk['metadata'] for chunk in chunks]
-            ids = [f"{collection_name}_{i}" for i in range(len(chunks))]
-            
-            console.print(f"[blue]🔢 Gerando {len(texts)} embeddings...[/blue]")
-            
-            # Gera embeddings
-            embeddings = self.generate_embeddings_batch(texts)
-            
-            # Cria/substitui coleção
-            try:
-                self.vector_store.delete_collection(collection_name)
-            except:
-                pass  # Coleção não existia
-            
-            collection = self.vector_store.create_collection(
-                name=collection_name,
-                metadata={"hnsw:space": "cosine"}  # Usa similaridade cosine
-            )
-            
-            # Adiciona documentos em batches
-            batch_size = 100  # ChromaDB recomenda batches menores
-            
-            for i in track(range(0, len(texts), batch_size), 
-                          description=f"Inserindo em {collection_name}..."):
-                batch_end = min(i + batch_size, len(texts))
-                
-                collection.add(
-                    documents=texts[i:batch_end],
-                    embeddings=embeddings[i:batch_end],
-                    metadatas=metadatas[i:batch_end],
-                    ids=ids[i:batch_end]
-                )
-            
-            console.print(f"[green]✅ Coleção {collection_name} criada com {len(texts)} documentos[/green]")
-            return True
-            
+        except ImportError:
+            logger.error("❌ openai package não instalado")
+            raise
         except Exception as e:
-            console.print(f"[red]❌ Erro criando coleção {collection_name}: {e}[/red]")
-            return False
+            logger.error(f"❌ Erro configurando OpenAI: {e}")
+            raise
     
-    def process_all_chunk_files(self, chunks_dir: str) -> Dict[str, Any]:
-        """
-        Processa todos os arquivos de chunks e cria coleções correspondentes.
-        """
-        chunks_path = Path(chunks_dir)
-        
-        if not chunks_path.exists():
-            console.print(f"[red]❌ Diretório de chunks não encontrado: {chunks_dir}[/red]")
-            return {}
-        
-        # Encontra todos os arquivos de chunks
-        chunk_files = list(chunks_path.glob("chunks_*.json"))
-        
-        if not chunk_files:
-            console.print(f"[red]❌ Nenhum arquivo de chunks encontrado em {chunks_dir}[/red]")
-            return {}
-        
-        console.print(f"[blue]📁 Encontrados {len(chunk_files)} arquivos de chunks[/blue]")
-        
-        results = {}
-        
-        for chunk_file in track(chunk_files, description="Processando arquivos de chunks..."):
-            # Extrai nome da estratégia do nome do arquivo
-            strategy_name = chunk_file.stem.replace("chunks_", "")
+    def _setup_huggingface(self):
+        """Configura cliente Hugging Face"""
+        try:
+            from sentence_transformers import SentenceTransformer
             
+            self.client = SentenceTransformer(self.model)
+            logger.info("✅ Cliente Hugging Face configurado")
+            
+        except ImportError:
+            logger.error("❌ sentence-transformers não instalado")
+            raise
+        except Exception as e:
+            logger.error(f"❌ Erro configurando Hugging Face: {e}")
+            raise
+    
+    def _setup_local(self):
+        """Configura modelo local"""
+        try:
+            from sentence_transformers import SentenceTransformer
+            
+            # Usar modelo local ou baixar se necessário
+            self.client = SentenceTransformer(self.model)
+            logger.info("✅ Modelo local configurado")
+            
+        except ImportError:
+            logger.error("❌ sentence-transformers não instalado para modelo local")
+            raise
+        except Exception as e:
+            logger.error(f"❌ Erro configurando modelo local: {e}")
+            raise
+    
+    def _setup_fallback(self):
+        """Configura fallback simples (embeddings aleatórios para demo)"""
+        logger.warning("⚠️ Usando embeddings de fallback (aleatórios)")
+        self.provider = 'fallback'
+        self.client = None
+    
+    def generate_embeddings(self, texts: List[str]) -> List[List[float]]:
+        """
+        Gera embeddings para lista de textos
+        
+        Args:
+            texts: Lista de textos para embedding
+            
+        Returns:
+            List[List[float]]: Lista de embeddings
+        """
+        if not texts:
+            return []
+        
+        logger.info(f"🔄 Gerando embeddings para {len(texts)} textos")
+        
+        embeddings = []
+        
+        for i, text in enumerate(texts):
+            # Verificar cache primeiro
+            cache_key = self._get_cache_key(text)
+            if cache_key in self.embedding_cache:
+                embeddings.append(self.embedding_cache[cache_key])
+                continue
+            
+            # Gerar embedding
             try:
-                # Carrega chunks
-                with open(chunk_file, 'r', encoding='utf-8') as f:
-                    chunks = json.load(f)
+                embedding = self._generate_single_embedding(text)
+                embeddings.append(embedding)
                 
-                console.print(f"[blue]📄 Processando {strategy_name}: {len(chunks)} chunks[/blue]")
+                # Adicionar ao cache
+                self.embedding_cache[cache_key] = embedding
                 
-                # Cria coleção
-                success = self.create_collection(strategy_name, chunks)
-                
-                if success:
-                    results[strategy_name] = {
-                        'status': 'success',
-                        'chunk_count': len(chunks),
-                        'collection_name': strategy_name,
-                        'embedding_model': f"{self.embedding_config['provider']}:{self.embedding_config['model']}"
-                    }
-                else:
-                    results[strategy_name] = {
-                        'status': 'failed',
-                        'error': 'Falha na criação da coleção'
-                    }
+                if (i + 1) % 10 == 0:
+                    logger.info(f"📊 Processados {i + 1}/{len(texts)} embeddings")
                     
             except Exception as e:
-                console.print(f"[red]❌ Erro processando {chunk_file}: {e}[/red]")
-                results[strategy_name] = {
-                    'status': 'failed',
-                    'error': str(e)
-                }
+                logger.error(f"❌ Erro gerando embedding para texto {i}: {e}")
+                # Usar embedding de fallback
+                embeddings.append(self._generate_fallback_embedding(text))
+        
+        logger.info(f"✅ {len(embeddings)} embeddings gerados")
+        return embeddings
+    
+    def _generate_single_embedding(self, text: str) -> List[float]:
+        """Gera embedding para um texto único"""
+        if self.provider == 'openai':
+            return self._generate_openai_embedding(text)
+        elif self.provider in ['huggingface', 'local']:
+            return self._generate_transformer_embedding(text)
+        else:
+            return self._generate_fallback_embedding(text)
+    
+    def _generate_openai_embedding(self, text: str) -> List[float]:
+        """Gera embedding usando OpenAI"""
+        try:
+            response = self.client.Embedding.create(
+                input=text,
+                model=self.model
+            )
+            return response['data'][0]['embedding']
+            
+        except Exception as e:
+            logger.error(f"❌ Erro OpenAI embedding: {e}")
+            return self._generate_fallback_embedding(text)
+    
+    def _generate_transformer_embedding(self, text: str) -> List[float]:
+        """Gera embedding usando Sentence Transformers"""
+        try:
+            embedding = self.client.encode(text)
+            return embedding.tolist()
+            
+        except Exception as e:
+            logger.error(f"❌ Erro transformer embedding: {e}")
+            return self._generate_fallback_embedding(text)
+    
+    def _generate_fallback_embedding(self, text: str) -> List[float]:
+        """Gera embedding de fallback (baseado em hash do texto)"""
+        # Usar hash do texto para gerar embedding determinístico
+        import hashlib
+        
+        # Criar seed baseado no texto
+        seed = int(hashlib.md5(text.encode()).hexdigest()[:8], 16)
+        np.random.seed(seed)
+        
+        # Gerar embedding de dimensão fixa
+        embedding_dim = 384  # Dimensão padrão
+        embedding = np.random.normal(0, 1, embedding_dim)
+        
+        # Normalizar
+        embedding = embedding / np.linalg.norm(embedding)
+        
+        return embedding.tolist()
+    
+    def _get_cache_key(self, text: str) -> str:
+        """Gera chave de cache para o texto"""
+        import hashlib
+        return hashlib.md5(f"{self.provider}_{self.model}_{text}".encode()).hexdigest()
+    
+    def calculate_similarity(self, embedding1: List[float], embedding2: List[float]) -> float:
+        """
+        Calcula similaridade de cosseno entre dois embeddings
+        
+        Args:
+            embedding1: Primeiro embedding
+            embedding2: Segundo embedding
+            
+        Returns:
+            float: Similaridade de cosseno (-1 a 1)
+        """
+        try:
+            vec1 = np.array(embedding1)
+            vec2 = np.array(embedding2)
+            
+            # Calcular produto escalar
+            dot_product = np.dot(vec1, vec2)
+            
+            # Calcular normas
+            norm1 = np.linalg.norm(vec1)
+            norm2 = np.linalg.norm(vec2)
+            
+            # Evitar divisão por zero
+            if norm1 == 0 or norm2 == 0:
+                return 0.0
+            
+            # Similaridade de cosseno
+            similarity = dot_product / (norm1 * norm2)
+            return float(similarity)
+            
+        except Exception as e:
+            logger.error(f"❌ Erro calculando similaridade: {e}")
+            return 0.0
+    
+    def find_most_similar(self, query_embedding: List[float], 
+                         candidate_embeddings: List[List[float]], 
+                         top_k: int = 5) -> List[Tuple[int, float]]:
+        """
+        Encontra embeddings mais similares ao query
+        
+        Args:
+            query_embedding: Embedding da query
+            candidate_embeddings: Lista de embeddings candidatos
+            top_k: Número de resultados mais similares
+            
+        Returns:
+            List[Tuple[int, float]]: Lista de (índice, similaridade)
+        """
+        similarities = []
+        
+        for i, candidate in enumerate(candidate_embeddings):
+            similarity = self.calculate_similarity(query_embedding, candidate)
+            similarities.append((i, similarity))
+        
+        # Ordenar por similaridade (maior primeiro)
+        similarities.sort(key=lambda x: x[1], reverse=True)
+        
+        return similarities[:top_k]
+    
+    def batch_similarity_search(self, query_text: str, 
+                               documents: List[Dict], 
+                               top_k: int = 5) -> List[Dict]:
+        """
+        Busca por similaridade em lote
+        
+        Args:
+            query_text: Texto da query
+            documents: Lista de documentos com embeddings
+            top_k: Número de resultados
+            
+        Returns:
+            List[Dict]: Documentos mais similares com scores
+        """
+        # Gerar embedding da query
+        query_embedding = self._generate_single_embedding(query_text)
+        
+        # Extrair embeddings dos documentos
+        doc_embeddings = []
+        for doc in documents:
+            if 'embedding' in doc:
+                doc_embeddings.append(doc['embedding'])
+            else:
+                # Gerar embedding se não existir
+                embedding = self._generate_single_embedding(doc.get('text', ''))
+                doc['embedding'] = embedding
+                doc_embeddings.append(embedding)
+        
+        # Encontrar mais similares
+        similar_indices = self.find_most_similar(
+            query_embedding, doc_embeddings, top_k
+        )
+        
+        # Retornar documentos com scores
+        results = []
+        for idx, score in similar_indices:
+            doc = documents[idx].copy()
+            doc['similarity_score'] = score
+            results.append(doc)
         
         return results
     
-    def test_retrieval(self, collection_name: str, query: str, k: int = 5) -> List[Dict]:
+    def get_embedding_stats(self, embeddings: List[List[float]]) -> Dict:
         """
-        Testa a recuperação de documentos para uma query.
+        Calcula estatísticas dos embeddings
         
-        Útil para debug e verificação se os embeddings estão funcionando.
+        Args:
+            embeddings: Lista de embeddings
+            
+        Returns:
+            Dict: Estatísticas
         """
-        try:
-            collection = self.vector_store.get_collection(collection_name)
-            
-            # Gera embedding da query
-            query_embedding = self.generate_embeddings_batch([query])[0]
-            
-            # Busca documentos similares
-            results = collection.query(
-                query_embeddings=[query_embedding],
-                n_results=k,
-                include=['documents', 'metadatas', 'distances']
-            )
-            
-            # Formata resultados
-            formatted_results = []
-            for i, (doc, metadata, distance) in enumerate(zip(
-                results['documents'][0],
-                results['metadatas'][0], 
-                results['distances'][0]
-            )):
-                formatted_results.append({
-                    'rank': i + 1,
-                    'content': doc[:200] + "..." if len(doc) > 200 else doc,
-                    'metadata': metadata,
-                    'similarity_score': round(1 - distance, 4),  # Converte distância para similaridade
-                    'distance': round(distance, 4)
-                })
-            
-            return formatted_results
-            
-        except Exception as e:
-            console.print(f"[red]❌ Erro testando retrieval: {e}[/red]")
-            return []
-    
-    def show_collections_summary(self):
-        """
-        Mostra resumo de todas as coleções criadas.
-        """
-        try:
-            collections = self.vector_store.list_collections()
-            
-            if not collections:
-                console.print("[yellow]⚠️  Nenhuma coleção encontrada[/yellow]")
-                return
-            
-            table = Table(title="🗃️  Coleções no Banco Vetorial")
-            table.add_column("Coleção", style="cyan")
-            table.add_column("Documentos", style="magenta")
-            table.add_column("Última Modificação", style="green")
-            
-            for collection in collections:
-                col_obj = self.vector_store.get_collection(collection.name)
-                count = col_obj.count()
-                
-                table.add_row(
-                    collection.name,
-                    str(count),
-                    "Recente"  # ChromaDB não expõe timestamp facilmente
-                )
-            
-            console.print(table)
-            
-        except Exception as e:
-            console.print(f"[red]❌ Erro listando coleções: {e}[/red]")
+        if not embeddings:
+            return {}
+        
+        embeddings_array = np.array(embeddings)
+        
+        # Calcular normas
+        norms = [np.linalg.norm(emb) for emb in embeddings]
+        
+        stats = {
+            'count': len(embeddings),
+            'dimensions': embeddings_array.shape[1],
+            'mean_norm': np.mean(norms),
+            'std_norm': np.std(norms),
+            'min_norm': np.min(norms),
+            'max_norm': np.max(norms),
+            'mean_values': np.mean(embeddings_array, axis=0).tolist()[:5],  # Primeiros 5
+            'provider': self.provider,
+            'model': self.model
+        }
+        
+        return stats
 
 def main():
-    """
-    Função principal para testar o gerador de embeddings.
-    """
-    console.print("[bold blue]🔢 RAG Embedding Generator - Iniciando...[/bold blue]")
+    """Função de teste"""
+    # Testar com diferentes provedores
+    providers = ['fallback']  # Usar fallback para demo
     
-    # Verifica se existem chunks
-    chunks_dir = "./data/chunks/"
-    if not Path(chunks_dir).exists():
-        console.print("[red]❌ Diretório de chunks não encontrado![/red]")
-        console.print("[yellow]Execute primeiro: python chunking_engine.py[/yellow]")
-        return
+    sample_texts = [
+        "Como solicitar férias na empresa?",
+        "Política de férias estabelece 30 dias anuais",
+        "Configuração de email corporativo"
+    ]
     
-    try:
-        # Inicializa gerador
-        generator = EmbeddingGenerator()
+    for provider in providers:
+        print(f"\n=== Testando {provider} ===")
         
-        # Processa todos os arquivos de chunks
-        results = generator.process_all_chunk_files(chunks_dir)
-        
-        # Salva resultados
-        results_path = Path("./results/")
-        results_path.mkdir(parents=True, exist_ok=True)
-        
-        with open(results_path / "embedding_results.json", 'w', encoding='utf-8') as f:
-            json.dump(results, f, ensure_ascii=False, indent=2)
-        
-        # Mostra resumo
-        console.print("\n[bold blue]📊 Resumo dos Embeddings:[/bold blue]")
-        for strategy, result in results.items():
-            if result['status'] == 'success':
-                console.print(f"[green]✅ {strategy}:[/green] {result['chunk_count']} embeddings criados")
-            else:
-                console.print(f"[red]❌ {strategy}:[/red] {result['error']}")
-        
-        # Mostra coleções
-        generator.show_collections_summary()
-        
-        # Teste rápido de retrieval
-        if results:
-            first_collection = next(iter(results.keys()))
-            console.print(f"\n[bold blue]🔍 Teste de Retrieval na coleção '{first_collection}':[/bold blue]")
+        try:
+            generator = EmbeddingGenerator(provider=provider)
             
-            test_results = generator.test_retrieval(
-                collection_name=first_collection,
-                query="O que é RAG?",
-                k=3
-            )
+            # Gerar embeddings
+            embeddings = generator.generate_embeddings(sample_texts)
             
-            for result in test_results:
-                console.print(f"[green]#{result['rank']}:[/green] Similaridade {result['similarity_score']}")
-                console.print(f"[dim]{result['content']}[/dim]\n")
-        
-        console.print("[bold green]✅ Embeddings gerados com sucesso![/bold green]")
-        
-    except Exception as e:
-        console.print(f"[red]❌ Erro durante execução: {e}[/red]")
-        console.print("[yellow]⚠️  Verifique se suas API keys estão configuradas no arquivo .env[/yellow]")
+            print(f"Embeddings gerados: {len(embeddings)}")
+            if embeddings:
+                print(f"Dimensões: {len(embeddings[0])}")
+            
+            # Testar similaridade
+            if len(embeddings) >= 2:
+                similarity = generator.calculate_similarity(embeddings[0], embeddings[1])
+                print(f"Similaridade entre textos 0 e 1: {similarity:.3f}")
+            
+            # Estatísticas
+            stats = generator.get_embedding_stats(embeddings)
+            print(f"Estatísticas: {stats}")
+            
+        except Exception as e:
+            print(f"❌ Erro testando {provider}: {e}")
 
 if __name__ == "__main__":
     main()
