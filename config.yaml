@@ -1,0 +1,76 @@
+# RAG System Configuration
+# Copie este arquivo como config_local.yaml e ajuste suas chaves
+
+# Modelos LLM
+llm:
+  provider: "openai"  # ou "gemini"
+  model: "gpt-4o-mini"
+  temperature: 0.1
+  max_tokens: 1000
+
+# Embeddings
+embeddings:
+  provider: "openai"  # ou "gemini"
+  model: "text-embedding-3-small"
+  dimensions: 1536
+
+# Estratégias de Chunking para Testar
+chunking_strategies:
+  recursive_500_100:
+    type: "recursive"
+    chunk_size: 500
+    chunk_overlap: 100
+  
+  recursive_1000_200:
+    type: "recursive"
+    chunk_size: 1000
+    chunk_overlap: 200
+  
+  token_400_50:
+    type: "token"
+    chunk_size: 400
+    chunk_overlap: 50
+  
+  semantic_auto:
+    type: "semantic"
+    min_chunk_size: 200
+    max_chunk_size: 800
+
+# Configurações de Retrieval para Testar
+retrieval_configs:
+  standard_conservative:
+    search_type: "similarity"
+    k: 3
+    score_threshold: 0.7
+    use_hyde: false
+  
+  standard_aggressive:
+    search_type: "similarity"
+    k: 5
+    score_threshold: 0.5
+    use_hyde: false
+  
+  hyde_enhanced:
+    search_type: "similarity"
+    k: 4
+    score_threshold: 0.6
+    use_hyde: true
+
+# Database
+vector_db:
+  type: "chroma"  # ou "pinecone"
+  persist_directory: "./chroma_db"
+  collection_name: "rag_docs"
+
+# Paths
+paths:
+  raw_docs: "./data/raw/"
+  processed_docs: "./data/processed/"
+  evaluation_data: "./data/evaluation/"
+  results: "./results/"
+
+# API Keys (definir no .env)
+api_keys:
+  openai: "${OPENAI_API_KEY}"
+  gemini: "${GEMINI_API_KEY}"
+  pinecone: "${PINECONE_API_KEY}"

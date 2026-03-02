@@ -1,0 +1,23 @@
+# Streamlit Web Interface Requirements
+# Add to existing requirements.txt
+
+# Web Framework
+streamlit>=1.28.0
+
+# Data Visualization
+plotly>=5.17.0
+pandas>=2.1.4
+
+# UI Components
+streamlit-option-menu>=0.3.6
+streamlit-aggrid>=0.3.4
+
+# File Upload & Processing
+streamlit-dropzone>=0.1.0
+
+# Monitoring & Analytics
+streamlit-analytics>=0.4.0
+
+# Additional utilities for web interface
+extra-streamlit-components>=0.1.60
+streamlit-elements>=0.1.0

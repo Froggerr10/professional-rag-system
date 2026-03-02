@@ -1,0 +1,26 @@
+# Arquivo de exemplo de documento para testar o RAG System
+# Este é um documento simples em formato texto
+
+Introdução ao RAG (Retrieval-Augmented Generation)
+
+RAG é uma técnica que combina a capacidade de recuperação de informações com a geração de texto por modelos de linguagem. O sistema funciona em duas etapas principais:
+
+1. Retrieval (Recuperação)
+O sistema busca documentos ou trechos relevantes em uma base de conhecimento baseado na consulta do usuário. Esta busca é geralmente feita através de similaridade semântica usando embeddings.
+
+2. Generation (Geração)  
+Os documentos recuperados são então fornecidos como contexto para um modelo de linguagem grande (LLM) que gera uma resposta baseada tanto no seu conhecimento pré-treinado quanto nas informações recuperadas.
+
+Vantagens do RAG:
+- Acesso a informações atualizadas sem retreinar o modelo
+- Redução de alucinações ao fornecer contexto factual
+- Capacidade de trabalhar com bases de conhecimento específicas
+- Transparência sobre as fontes das informações
+
+Desafios do RAG:
+- Qualidade da recuperação afeta diretamente a qualidade da resposta
+- Necessidade de técnicas de chunking eficientes
+- Balanceamento entre precisão e recall na busca
+- Otimização dos embeddings para o domínio específico
+
+Este documento serve como teste para o sistema RAG desenvolvido por David De Cunto.
